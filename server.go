@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	crand "crypto/rand"
+	"errors"
+	"log"
+	"math"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+var (
+	serverRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "loadsim_requests_total",
+		Help: "Requests answered by the server, by HTTP status code.",
+	}, []string{"code"})
+
+	serverDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "loadsim_request_duration_seconds",
+		Help:    "Time the server took to answer a request.",
+		Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+	})
+
+	dataBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "loadsim_data_bytes",
+		Help: "Size of the data file. Grows with every successful request.",
+	})
+
+	dataCapacityBytes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "loadsim_data_capacity_bytes",
+		Help: "Size at which the data file counts as full.",
+	})
+)
+
+var errFull = errors.New("data file full")
+
+type server struct {
+	baseLatency time.Duration
+
+	mu       sync.Mutex
+	file     *os.File
+	size     int64
+	capacity int64
+	record   []byte
+}
+
+func runServer(ctx context.Context) error {
+	prometheus.MustRegister(serverRequests, serverDuration, dataBytes, dataCapacityBytes)
+
+	s := &server{
+		baseLatency: envDuration("BASE_LATENCY", 20*time.Millisecond),
+		capacity:    int64(envFloat("DATA_CAPACITY_BYTES", 1<<30)),
+		record:      make([]byte, int(envFloat("RECORD_BYTES", 512))),
+	}
+	// Random bytes, so file system compression does not hide the growth.
+	crand.Read(s.record)
+
+	dataFile := env("DATA_FILE", "data/records")
+	if err := os.MkdirAll(filepath.Dir(dataFile), 0o750); err != nil {
+		return err
+	}
+	var err error
+	s.file, err = os.OpenFile(dataFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		return err
+	}
+	defer s.file.Close()
+	info, err := s.file.Stat()
+	if err != nil {
+		return err
+	}
+	s.size = info.Size()
+	dataBytes.Set(float64(s.size))
+	dataCapacityBytes.Set(float64(s.capacity))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/work", s.work)
+	mux.Handle("/metrics", promhttp.Handler())
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {})
+	return serve(ctx, mux)
+}
+
+func (s *server) work(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
+	// Log-normal, because real latencies are never negative and have a long
+	// tail of slow requests.
+	latency := time.Duration(float64(s.baseLatency) * math.Exp(0.3*rand.NormFloat64()))
+	if !sleep(r.Context(), latency) {
+		return
+	}
+
+	code := http.StatusOK
+	if err := s.store(); errors.Is(err, errFull) {
+		code = http.StatusInsufficientStorage
+	} else if err != nil {
+		log.Printf("store: %v", err)
+		code = http.StatusInternalServerError
+	}
+
+	w.WriteHeader(code)
+	serverRequests.WithLabelValues(strconv.Itoa(code)).Inc()
+	serverDuration.Observe(time.Since(start).Seconds())
+}
+
+func (s *server) store() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.size+int64(len(s.record)) > s.capacity {
+		return errFull
+	}
+	n, err := s.file.Write(s.record)
+	s.size += int64(n)
+	dataBytes.Set(float64(s.size))
+	return err
+}

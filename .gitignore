@@ -1,0 +1,6 @@
+# Output of go build
+/cn_observ_loadsim
+/cn_observ_loadsim.exe
+
+# Data file of a local server run
+/data/
