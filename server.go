@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,8 +22,8 @@ import (
 var (
 	serverRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "loadsim_requests_total",
-		Help: "Requests answered by the server, by HTTP status code.",
-	}, []string{"code"})
+		Help: "Requests answered by the server, by HTTP status code and sender.",
+	}, []string{"code", "source"})
 
 	serverDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "loadsim_request_duration_seconds",
@@ -43,8 +44,17 @@ var (
 
 var errFull = errors.New("data file full")
 
+// sourceHeader names the sender of a request. Only names listed in SOURCES
+// become a label value, everything else counts as unknownSource. Otherwise
+// any client could create an unlimited number of time series.
+const (
+	sourceHeader  = "X-Loadsim-Source"
+	unknownSource = "unknown"
+)
+
 type server struct {
 	baseLatency time.Duration
+	sources     map[string]bool
 
 	mu       sync.Mutex
 	file     *os.File
@@ -58,6 +68,7 @@ func runServer(ctx context.Context) error {
 
 	s := &server{
 		baseLatency: envDuration("BASE_LATENCY", 20*time.Millisecond),
+		sources:     parseSources(env("SOURCES", "")),
 		capacity:    int64(envFloat("DATA_CAPACITY_BYTES", 1<<30)),
 		record:      make([]byte, int(envFloat("RECORD_BYTES", 512))),
 	}
@@ -108,8 +119,27 @@ func (s *server) work(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(code)
-	serverRequests.WithLabelValues(strconv.Itoa(code)).Inc()
+	serverRequests.WithLabelValues(strconv.Itoa(code), s.source(r)).Inc()
 	serverDuration.Observe(time.Since(start).Seconds())
+}
+
+// parseSources turns a comma separated list such as "a,b,c" into a set.
+func parseSources(list string) map[string]bool {
+	sources := map[string]bool{}
+	for _, name := range strings.Split(list, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			sources[name] = true
+		}
+	}
+	return sources
+}
+
+// source returns the sender named in the request header if it is a known one.
+func (s *server) source(r *http.Request) string {
+	if name := r.Header.Get(sourceHeader); s.sources[name] {
+		return name
+	}
+	return unknownSource
 }
 
 func (s *server) store() error {

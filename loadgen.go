@@ -39,6 +39,8 @@ func runLoadgen(ctx context.Context) error {
 		return err
 	}
 	peakRate := envFloat("PEAK_RATE", 5)
+	// Name sent to the server with every request, so it can count per sender.
+	source := env("SOURCE", "")
 	prometheus.MustRegister(loadgenRequests, loadgenTargetRate)
 
 	// A fixed shift per pod name makes replicas ramp up and down at slightly
@@ -47,7 +49,7 @@ func runLoadgen(ctx context.Context) error {
 	shift := profileShift(hostname, envDuration("PROFILE_JITTER", 45*time.Minute))
 	log.Printf("profile shifted by %s", shift)
 
-	go generate(ctx, target, location, shift, peakRate)
+	go generate(ctx, target, source, location, shift, peakRate)
 
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
@@ -62,7 +64,7 @@ func profileShift(name string, jitter time.Duration) time.Duration {
 	return time.Duration((2*u - 1) * float64(jitter))
 }
 
-func generate(ctx context.Context, target string, location *time.Location,
+func generate(ctx context.Context, target, source string, location *time.Location,
 	shift time.Duration, peakRate float64) {
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -89,15 +91,18 @@ func generate(ctx context.Context, target string, location *time.Location,
 		if !sleep(ctx, time.Duration(wait*float64(time.Second))) {
 			return
 		}
-		go send(ctx, client, target)
+		go send(ctx, client, target, source)
 	}
 }
 
-func send(ctx context.Context, client *http.Client, target string) {
+func send(ctx context.Context, client *http.Client, target, source string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		log.Printf("request: %v", err)
 		return
+	}
+	if source != "" {
+		req.Header.Set(sourceHeader, source)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
