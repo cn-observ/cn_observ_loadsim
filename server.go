@@ -61,6 +61,11 @@ type server struct {
 	size     int64
 	capacity int64
 	record   []byte
+
+	// Injected memory leak. Every request adds leakBytes to leaked, which is
+	// never freed, until the container hits its memory limit.
+	leakBytes int
+	leaked    [][]byte
 }
 
 func runServer(ctx context.Context) error {
@@ -71,6 +76,7 @@ func runServer(ctx context.Context) error {
 		sources:     parseSources(env("SOURCES", "")),
 		capacity:    int64(envFloat("DATA_CAPACITY_BYTES", 1<<30)),
 		record:      make([]byte, int(envFloat("RECORD_BYTES", 512))),
+		leakBytes:   int(envFloat("LEAK_BYTES_PER_REQUEST", 0)),
 	}
 	// Random bytes, so file system compression does not hide the growth.
 	crand.Read(s.record)
@@ -145,6 +151,13 @@ func (s *server) source(r *http.Request) string {
 func (s *server) store() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.leakBytes > 0 {
+		leak := make([]byte, s.leakBytes)
+		// Random bytes, so the memory is really written and counts as in use.
+		crand.Read(leak)
+		s.leaked = append(s.leaked, leak)
+	}
 
 	if s.size+int64(len(s.record)) > s.capacity {
 		return errFull
