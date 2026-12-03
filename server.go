@@ -4,6 +4,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"math/rand/v2"
@@ -40,7 +41,16 @@ var (
 		Name: "loadsim_data_capacity_bytes",
 		Help: "Size at which the data file counts as full.",
 	})
+
+	leakBytesPerRequest = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "loadsim_leak_bytes_per_request",
+		Help: "Bytes the server keeps in memory for good on every request. Above 0 while a memory leak is injected.",
+	})
 )
+
+// maxLeakBytes limits the leak per request, so a typo cannot fill the memory
+// limit within seconds.
+const maxLeakBytes = 1 << 20
 
 var errFull = errors.New("data file full")
 
@@ -62,21 +72,21 @@ type server struct {
 	capacity int64
 	record   []byte
 
-	// Injected memory leak. Every request adds leakBytes to leaked, which is
-	// never freed, until the container hits its memory limit.
+	// Injected memory leak, set at runtime through the admin endpoint. Every
+	// request adds leakBytes to leaked, which is never freed, until the
+	// container hits its memory limit or restarts.
 	leakBytes int
 	leaked    [][]byte
 }
 
 func runServer(ctx context.Context) error {
-	prometheus.MustRegister(serverRequests, serverDuration, dataBytes, dataCapacityBytes)
+	prometheus.MustRegister(serverRequests, serverDuration, dataBytes, dataCapacityBytes, leakBytesPerRequest)
 
 	s := &server{
 		baseLatency: envDuration("BASE_LATENCY", 20*time.Millisecond),
 		sources:     parseSources(env("SOURCES", "")),
 		capacity:    int64(envFloat("DATA_CAPACITY_BYTES", 1<<30)),
 		record:      make([]byte, int(envFloat("RECORD_BYTES", 512))),
-		leakBytes:   int(envFloat("LEAK_BYTES_PER_REQUEST", 0)),
 	}
 	// Random bytes, so file system compression does not hide the growth.
 	crand.Read(s.record)
@@ -99,11 +109,38 @@ func runServer(ctx context.Context) error {
 	dataBytes.Set(float64(s.size))
 	dataCapacityBytes.Set(float64(s.capacity))
 
+	// The admin endpoint listens on localhost only, so it is not reachable
+	// through the service, only with kubectl port-forward.
+	admin := http.NewServeMux()
+	admin.HandleFunc("PUT /leak", s.setLeak)
+	go func() {
+		if err := serve(ctx, env("ADMIN_ADDR", "127.0.0.1:8081"), admin); err != nil {
+			log.Fatalf("admin: %v", err)
+		}
+	}()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/work", s.work)
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {})
-	return serve(ctx, mux)
+	return serve(ctx, env("LISTEN_ADDR", ":8080"), mux)
+}
+
+// setLeak sets the bytes leaked per request, for example PUT /leak?bytes=64.
+// 0 stops the leak. Memory already leaked stays in use until a restart.
+func (s *server) setLeak(w http.ResponseWriter, r *http.Request) {
+	n, err := strconv.Atoi(r.URL.Query().Get("bytes"))
+	if err != nil || n < 0 || n > maxLeakBytes {
+		http.Error(w, fmt.Sprintf("bytes must be a number from 0 to %d", maxLeakBytes), http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	s.leakBytes = n
+	s.mu.Unlock()
+
+	leakBytesPerRequest.Set(float64(n))
+	log.Printf("leak set to %d bytes per request", n)
 }
 
 func (s *server) work(w http.ResponseWriter, r *http.Request) {

@@ -54,7 +54,7 @@ func runLoadgen(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {})
-	return serve(ctx, mux)
+	return serve(ctx, env("LISTEN_ADDR", ":8080"), mux)
 }
 
 func profileShift(name string, jitter time.Duration) time.Duration {

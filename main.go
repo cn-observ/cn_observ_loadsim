@@ -38,9 +38,9 @@ func main() {
 	}
 }
 
-func serve(ctx context.Context, handler http.Handler) error {
+func serve(ctx context.Context, addr string, handler http.Handler) error {
 	srv := &http.Server{
-		Addr:              env("LISTEN_ADDR", ":8080"),
+		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
